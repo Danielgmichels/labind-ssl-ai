@@ -51,20 +51,42 @@ class ConditionIsEnemyPrepareKickoff(Node):
 # NÓS DE CONDIÇÃO (Ofensivas)
 # ==========================================
 class ConditionIsNearBall(Node):
-    """Retorna SUCCESS se o robô estiver com a posse de bola (muito perto dela)."""
+    """
+    Retorna SUCCESS se o robô estiver com a posse de bola consolidada:
+    1. Distância ao centro do robô compatível com o alcance do rolete (< 15cm);
+    2. A bola está alinhada à frente do robô (no cone do dribbler +-50 graus);
+    3. Nenhum adversário está mais próximo da bola (evita confundir desarme com posse).
+    """
     def tick(self, blackboard):
         if blackboard.my_pos is None or blackboard.ball_pos is None:
             return NodeState.FAILURE
-            
-        # Calcula a distância exata até a bola[cite: 1]
-        dist = math.hypot(blackboard.ball_pos.x - blackboard.my_pos.pos.x,
-                          blackboard.ball_pos.y - blackboard.my_pos.pos.y)
-                          
-        # Aquele nosso limite de 12cm que já estava funcionando bem[cite: 1]
-        if dist < 0.12:
-            return NodeState.SUCCESS
-            
-        return NodeState.FAILURE
+
+        dx = blackboard.ball_pos.x - blackboard.my_pos.pos.x
+        dy = blackboard.ball_pos.y - blackboard.my_pos.pos.y
+        dist = math.hypot(dx, dy)
+
+        # Alcance físico do robô SSL com bola encostada no bico
+        if dist > 0.16:
+            return NodeState.FAILURE
+
+        # Verifica se a bola está à frente do robô (cone do dribbler frontal)
+        angle_to_ball = math.atan2(dy, dx)
+        diff_angle = (angle_to_ball - blackboard.my_pos.yaw + math.pi) % (2.0 * math.pi) - math.pi
+        if abs(diff_angle) > math.radians(50.0):
+            return NodeState.FAILURE
+
+        # Verifica se um adversário está mais perto da bola (situação de desarme/combate)
+        enemies = getattr(blackboard, 'enemies', [])
+        for enemy in enemies:
+            if abs(enemy.pos.x) < 0.001 and abs(enemy.pos.y) < 0.001:
+                continue
+            dist_enemy_to_ball = math.hypot(enemy.pos.x - blackboard.ball_pos.x,
+                                            enemy.pos.y - blackboard.ball_pos.y)
+            if dist_enemy_to_ball < (dist - 0.02):
+                # Adversário está mais perto da bola; nós estamos dando o bote/desarme
+                return NodeState.FAILURE
+
+        return NodeState.SUCCESS
 
 class ConditionIsInShootingZone(Node):
     """Retorna SUCCESS se o robô estiver a menos de 4 metros do gol inimigo."""
@@ -207,11 +229,11 @@ class ConditionIsBallSafeToClear(Node):
         self.last_pos = blackboard.ball_pos
         self.last_time = current_time
         
-        # 2. Verifica se a bola está dentro da nossa área de defesa
+        # 2. Verifica se a bola está dentro da nossa área de defesa (Divisão A: X 1.8m, Y +-1.8m)
         if blackboard.our_goal_x > 0:
-            na_area = (4.5 <= blackboard.ball_pos.x <= 6.0) and (-1.5 <= blackboard.ball_pos.y <= 1.5)
+            na_area = (4.2 <= blackboard.ball_pos.x <= 6.0) and (-1.8 <= blackboard.ball_pos.y <= 1.8)
         else:
-            na_area = (-6.0 <= blackboard.ball_pos.x <= -4.5) and (-1.5 <= blackboard.ball_pos.y <= 1.5)
+            na_area = (-6.0 <= blackboard.ball_pos.x <= -4.2) and (-1.8 <= blackboard.ball_pos.y <= 1.8)
         
         # 3. A Regra de Ouro: Tá na área E tá lenta (menos de 1.2 m/s)? Limpa!
         if na_area and self.speed < 1.2:
@@ -444,11 +466,14 @@ class ConditionIsUnderPressure(Node):
     """
     Retorna SUCCESS se houver um adversário dentro do raio de perigo (danger_radius),
     ameaçando roubar a posse de bola.
+    Aplica filtro direcional: apenas adversários no cone frontal/lateral ameaçam a bola.
+    Adversários na retaguarda (traseira) são ignorados para não interromper arrancadas ofensivas.
     Salva o adversário mais próximo em blackboard.threatening_enemy.
     """
-    def __init__(self, danger_radius=None):
+    def __init__(self, danger_radius=None, max_threat_angle_deg=105.0):
         super().__init__()
         self.danger_radius = danger_radius
+        self.max_threat_angle_rad = math.radians(max_threat_angle_deg)
 
     def tick(self, blackboard):
         if blackboard.my_pos is None:
@@ -467,12 +492,18 @@ class ConditionIsUnderPressure(Node):
             if abs(obs.pos.x) < 0.001 and abs(obs.pos.y) < 0.001:
                 continue
 
-            dist = math.hypot(obs.pos.x - blackboard.my_pos.pos.x,
-                              obs.pos.y - blackboard.my_pos.pos.y)
+            dx = obs.pos.x - blackboard.my_pos.pos.x
+            dy = obs.pos.y - blackboard.my_pos.pos.y
+            dist = math.hypot(dx, dy)
 
             if dist < threshold and dist < min_dist:
-                min_dist = dist
-                closest_enemy = obs
+                # FILTRO DIRECIONAL: Só considera ameaça se estiver no cone frontal/lateral
+                # Se estiver atrás do robô, o próprio chassi já bloqueia e o robô deve arrancar
+                angle_to_enemy = math.atan2(dy, dx)
+                angle_diff = (angle_to_enemy - blackboard.my_pos.yaw + math.pi) % (2.0 * math.pi) - math.pi
+                if abs(angle_diff) <= self.max_threat_angle_rad:
+                    min_dist = dist
+                    closest_enemy = obs
 
         if closest_enemy is not None:
             blackboard.threatening_enemy = closest_enemy

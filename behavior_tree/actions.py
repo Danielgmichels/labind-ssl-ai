@@ -45,7 +45,8 @@ class ActionPrepareKickoff(Node):
         # Agora acessamos o controller e os obstáculos diretamente do Blackboard
         vf, vl, _ = blackboard.controller.calculate_velocity(
             blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, 
-            alvo_x, alvo_y, blackboard.obstacles
+            alvo_x, alvo_y, blackboard.obstacles,
+            robot_id=blackboard.my_id
         )
         
         # 3. Rotação (Mira na bola)
@@ -102,22 +103,23 @@ class ActionGoToBall(Node):
             return NodeState.RUNNING
         
         # Proteção de Geofencing: Se a bola rolou pra dentro da área
-        # (Lembrando que o campo longo vai até -6.0 e 6.0, com a área até -5.0 e 5.0)
-        na_area_esq = (-6.0 <= alvo_x <= -5.0) and (-1.5 <= alvo_y <= 1.5)
-        na_area_dir = (5.0 <= alvo_x <= 6.0) and (-1.5 <= alvo_y <= 1.5)
+        # (Campo de 12x9m com grande área da Divisão A: X de -6.0 a -4.2 e 4.2 a 6.0, Y de -1.8 a 1.8)
+        na_area_esq = (-6.0 <= alvo_x <= -4.2) and (-1.8 <= alvo_y <= 1.8)
+        na_area_dir = (4.2 <= alvo_x <= 6.0) and (-1.8 <= alvo_y <= 1.8)
         
         if na_area_esq:
-            alvo_x = -4.8
-            alvo_y = max(-1.2, min(alvo_y, 1.2))
+            alvo_x = -4.0
+            alvo_y = max(-1.8, min(alvo_y, 1.8))
         elif na_area_dir:
-            alvo_x = 4.8
-            alvo_y = max(-1.2, min(alvo_y, 1.2))
+            alvo_x = 4.0
+            alvo_y = max(-1.8, min(alvo_y, 1.8))
 
 
-        # APF para calcular o caminho, desviando de robôs e das paredes virtuais
+        # APF / Path Planner para calcular o caminho, desviando de robôs e das paredes virtuais
         vf, vl, vw = blackboard.controller.calculate_velocity(
             blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, 
-            alvo_x, alvo_y, blackboard.obstacles
+            alvo_x, alvo_y, blackboard.obstacles,
+            robot_id=blackboard.my_id
         )
         
         # PASS RECEPTION ASSIST: Se este robô é o alvo do passe em andamento,
@@ -181,7 +183,8 @@ class ActionSmartDribble(Node):
         # 2. Navegação com APF usando o novo alvo dinâmico
         vf, vl, vw = blackboard.controller.calculate_velocity(
             blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, 
-            alvo_x, alvo_y, blackboard.obstacles
+            alvo_x, alvo_y, blackboard.obstacles,
+            robot_id=blackboard.my_id
         )
         
         # 3. O Freio de Evasão
@@ -206,17 +209,25 @@ class ActionShieldBall(Node):
     de drible da SSL Divisão A (máx 0.8m / 1.5s) antes de ceder a posse com FAILURE
     para ativar o passe de recuo.
     """
-    def __init__(self, max_duration=None, max_distance=None):
+    def __init__(self, max_duration=None, max_distance=None, cooldown=1.0):
         super().__init__()
         self.max_duration = max_duration
         self.max_distance = max_distance
+        self.cooldown = cooldown
         self.start_time = None
         self.start_x = None
         self.start_y = None
         self.last_tick_time = 0.0
+        self.last_timeout_time = 0.0
 
     def tick(self, blackboard):
         if blackboard.my_pos is None:
+            return NodeState.FAILURE
+
+        now = time.time()
+        # Trava de Cooldown: Se a blindagem atingiu o limite recentemente, força FAILURE
+        # para que o robô não entre em loop e seja obrigado a passar ou conduzir
+        if (now - self.last_timeout_time) < self.cooldown:
             return NodeState.FAILURE
 
         shield_cfg = TACTICAL_CONFIG.get("SHIELD", {})
@@ -226,7 +237,6 @@ class ActionShieldBall(Node):
         tangent_dist = shield_cfg.get("tangent_distance", 0.60)
         field_margin_y = shield_cfg.get("field_margin_y", 2.60)
 
-        now = time.time()
         # Reinicia odômetro se a ação foi interrompida por mais de 0.3s
         if self.start_time is None or (now - self.last_tick_time) > 0.3:
             self.start_time = now
@@ -239,8 +249,9 @@ class ActionShieldBall(Node):
         dist_percorrida = math.hypot(blackboard.my_pos.pos.x - self.start_x,
                                      blackboard.my_pos.pos.y - self.start_y)
 
-        # Se atingiu o limite de condução ou tempo, falha para liberar o passe de recuo
+        # Se atingiu o limite de condução ou tempo, ativa cooldown e falha para liberar o fluxo
         if elapsed_time > limit_duration or dist_percorrida > limit_distance:
+            self.last_timeout_time = now
             self.start_time = None
             return NodeState.FAILURE
 
@@ -270,42 +281,75 @@ class ActionShieldBall(Node):
         dy_enemy = threatening_enemy.pos.y - blackboard.my_pos.pos.y
         angulo_adversario = math.atan2(dy_enemy, dx_enemy)
 
-        # Target Yaw: Oposto ao adversário (+ pi) para virar a carcaça traseira contra ele
-        target_yaw = (angulo_adversario + math.pi + math.pi) % (2 * math.pi) - math.pi
+        # Target Yaw: Traseira apontada para o adversário (frente apontando no sentido oposto angulo_adversario + pi)
+        # Coloca a massa de metal do robô entre a bola (no rolete frontal) e o marcador
+        target_yaw = (angulo_adversario) % (2.0 * math.pi) - math.pi
 
-        # 4. Evasão Tangencial (Escape Perpendicular ao Adversário)
-        tangente_1 = angulo_adversario + (math.pi / 2.0)
-        tangente_2 = angulo_adversario - (math.pi / 2.0)
+        # 4. Evasão Ativa com Condução para Espaço Aberto (Fuga da Pressão)
+        # Gera múltiplos vetores candidatos (oblíquo-traseiro, tangenciais e evasão direta)
+        angulos_fuga = [
+            angulo_adversario + math.pi,                # Direto para trás do adversário (180 deg)
+            angulo_adversario + (2.0 * math.pi / 3.0),  # Oblíquo afastando (+120 deg)
+            angulo_adversario - (2.0 * math.pi / 3.0),  # Oblíquo afastando (-120 deg)
+            angulo_adversario + (math.pi / 2.0),        # Tangencial puro (+90 deg)
+            angulo_adversario - (math.pi / 2.0),        # Tangencial puro (-90 deg)
+        ]
 
-        # Projeta pontos candidatos
-        cand1_x = blackboard.my_pos.pos.x + tangent_dist * math.cos(tangente_1)
-        cand1_y = blackboard.my_pos.pos.y + tangent_dist * math.sin(tangente_1)
+        dist_fuga = max(tangent_dist, 0.80)
+        best_target = None
+        best_score = -float('inf')
 
-        cand2_x = blackboard.my_pos.pos.x + tangent_dist * math.cos(tangente_2)
-        cand2_y = blackboard.my_pos.pos.y + tangent_dist * math.sin(tangente_2)
-
-        score1 = 0.0
-        score2 = 0.0
-
-        if abs(cand1_y) < field_margin_y: score1 += 1.0
-        if abs(cand2_y) < field_margin_y: score2 += 1.0
-
-        # Favorece progredir levemente ao ataque se houver espaço
         direcao_ataque = 1.0 if blackboard.enemy_goal_x > 0 else -1.0
-        if (cand1_x - blackboard.my_pos.pos.x) * direcao_ataque > 0: score1 += 0.5
-        if (cand2_x - blackboard.my_pos.pos.x) * direcao_ataque > 0: score2 += 0.5
+        enemies = getattr(blackboard, 'enemies', [])
 
-        if score1 >= score2:
-            alvo_x, alvo_y = cand1_x, cand1_y
+        for ang_cand in angulos_fuga:
+            cx = blackboard.my_pos.pos.x + dist_fuga * math.cos(ang_cand)
+            cy = blackboard.my_pos.pos.y + dist_fuga * math.sin(ang_cand)
+
+            # Filtra pontos fora dos limites de campo
+            if abs(cy) > field_margin_y or abs(cx) > 5.5:
+                continue
+
+            score = 0.0
+            # Bonifica progressão ofensiva se o caminho estiver limpo
+            if (cx - blackboard.my_pos.pos.x) * direcao_ataque > 0:
+                score += 0.8
+
+            # Bonifica distância em relação a todos os adversários
+            min_dist_other = float('inf')
+            for obs in enemies:
+                if abs(obs.pos.x) < 0.001 and abs(obs.pos.y) < 0.001:
+                    continue
+                d_obs = math.hypot(cx - obs.pos.x, cy - obs.pos.y)
+                if d_obs < min_dist_other:
+                    min_dist_other = d_obs
+            score += min_dist_other
+
+            if score > best_score:
+                best_score = score
+                best_target = (cx, cy)
+
+        if best_target is not None:
+            alvo_x, alvo_y = best_target
         else:
-            alvo_x, alvo_y = cand2_x, cand2_y
+            # Fallback seguro: tangencial
+            alvo_x = blackboard.my_pos.pos.x + dist_fuga * math.cos(angulo_adversario + math.pi / 2.0)
+            alvo_y = blackboard.my_pos.pos.y + dist_fuga * math.sin(angulo_adversario + math.pi / 2.0)
 
         alvo_y = max(-field_margin_y, min(alvo_y, field_margin_y))
 
-        # 5. Navegação APF com Orientação Desacoplada
+        # Filtra o adversário colado para não congelar o planejador local por colisão aparente
+        threat_id = getattr(threatening_enemy, 'id', None)
+        obstacles_filtered = [
+            obs for obs in blackboard.obstacles
+            if getattr(obs, 'id', None) != threat_id
+        ]
+
+        # 5. Navegação com Orientação Desacoplada
         vf, vl, vw = blackboard.controller.calculate_velocity(
             blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw,
-            alvo_x, alvo_y, blackboard.obstacles, target_yaw=target_yaw
+            alvo_x, alvo_y, obstacles_filtered, target_yaw=target_yaw,
+            robot_id=blackboard.my_id
         )
 
         blackboard.action.send_command(
@@ -444,7 +488,8 @@ class ActionPositionForPass(Node):
         # 2. Navegação com APF
         vf, vl, vw = blackboard.controller.calculate_velocity(
             blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, 
-            alvo_x, alvo_y, blackboard.obstacles
+            alvo_x, alvo_y, blackboard.obstacles,
+            robot_id=blackboard.my_id
         )
         
         # 3. Gira como um radar (Bico apontado para a bola)
@@ -560,7 +605,8 @@ class ActionInterceptPass(Node):
         # 2. Navega IGNORANDO as paredes do APF (lista vazia []) para não ser repelido da jogada
         vf, vl, _ = blackboard.controller.calculate_velocity(
             blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, 
-            intercept_x, intercept_y, [] 
+            intercept_x, intercept_y, [],
+            robot_id=blackboard.my_id
         )
 
         # Boost de aceleração na recepção: se houver erro em relação à trajetória,
@@ -632,7 +678,8 @@ class ActionDefendGoal(Node):
         # 4. Navegação 100% focada, ignorando as barreiras da área para o goleiro poder se mexer solto
         vf, vl, vw = blackboard.controller.calculate_velocity(
             blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, 
-            alvo_x, alvo_y, [] # O Goleiro ignora paredes virtuais!
+            alvo_x, alvo_y, [], # O Goleiro ignora paredes virtuais!
+            robot_id=blackboard.my_id
         )
         
         # 5. Gira encarando a bola
@@ -682,7 +729,8 @@ class ActionClearBall(Node):
             # 2. Navega até a bola com o APF normal
             vf, vl, _ = blackboard.controller.calculate_velocity(
                 blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, 
-                alvo_x, alvo_y, blackboard.obstacles
+                alvo_x, alvo_y, blackboard.obstacles,
+                robot_id=blackboard.my_id
             )
             
         else:
@@ -737,8 +785,14 @@ class ActionZagueiroBloqueio(Node):
         velocidade_chute = 0.0
         velocidade_driblador = 0.0
 
-        # 1. INSTINTO DE DEFESA (Bola invadiu a zona de 60cm dele)
-        if dist_bola < 0.60:
+        # 1. INSTINTO DE DEFESA (Bola invadiu a zona de 60cm dele, desde que fora da nossa grande área)
+        na_nossa_area = (
+            (-6.0 <= blackboard.ball_pos.x <= -4.2 and -1.8 <= blackboard.ball_pos.y <= 1.8)
+            if blackboard.our_goal_x < 0 else
+            (4.2 <= blackboard.ball_pos.x <= 6.0 and -1.8 <= blackboard.ball_pos.y <= 1.8)
+        )
+
+        if dist_bola < 0.60 and not na_nossa_area:
             # Abandona a linha da barreira e ataca a bola de frente!
             alvo_x = blackboard.ball_pos.x
             alvo_y = blackboard.ball_pos.y
@@ -753,15 +807,25 @@ class ActionZagueiroBloqueio(Node):
             dy = blackboard.ball_pos.y - 0.0
             angulo_bola = math.atan2(dy, dx)
             
-            raio_zaga = 2.0 # Fica seguro fora da grande área
+            # Raio de segurança cobrindo a diagonal da grande área (sqrt(1.8^2 + 1.8^2) = ~2.55m)
+            raio_zaga = 2.70 # Fica seguro fora da grande área em qualquer ângulo
             
             alvo_x = blackboard.our_goal_x + raio_zaga * math.cos(angulo_bola)
             alvo_y = 0.0 + raio_zaga * math.sin(angulo_bola)
+
+        # Geofence de segurança rígida: zagueiro nunca invade a grande área
+        if blackboard.our_goal_x < 0:
+            if alvo_x < -4.0 and abs(alvo_y) < 2.0:
+                alvo_x = -4.0
+        else:
+            if alvo_x > 4.0 and abs(alvo_y) < 2.0:
+                alvo_x = 4.0
         
         # 3. Navegação com APF
         vf, vl, _ = blackboard.controller.calculate_velocity(
             blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, 
-            alvo_x, alvo_y, blackboard.obstacles
+            alvo_x, alvo_y, blackboard.obstacles,
+            robot_id=blackboard.my_id
         )
         
         # 4. Gira sempre encarando a bola para estar pronto pro bote
@@ -818,14 +882,23 @@ class ActionZagueiroMarcacao(Node):
                 alvo_x = inimigo_perigoso.pos.x
                 alvo_y = inimigo_perigoso.pos.y
         else:
-            # Fallback (Se não tiver inimigos no simulador): Fica do lado da área
-            alvo_x = -4.5
+            # Fallback (Se não tiver inimigos no simulador): Fica à frente da grande área
+            alvo_x = -4.0 if blackboard.our_goal_x < 0 else 4.0
             alvo_y = -1.0
+
+        # Geofence de segurança rígida: nunca entra na grande área para marcar
+        if blackboard.our_goal_x < 0:
+            if alvo_x < -4.0 and abs(alvo_y) < 2.0:
+                alvo_x = -4.0
+        else:
+            if alvo_x > 4.0 and abs(alvo_y) < 2.0:
+                alvo_x = 4.0
 
         # Navega com APF
         vf, vl, vw = blackboard.controller.calculate_velocity(
             blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, 
-            alvo_x, alvo_y, blackboard.obstacles
+            alvo_x, alvo_y, blackboard.obstacles,
+            robot_id=blackboard.my_id
         )
         
         # Gira encarando a bola
@@ -883,7 +956,8 @@ class ActionMidfieldSupport(Node):
         # 3. Navega com o nosso APF
         vf, vl, vw = blackboard.controller.calculate_velocity(
             blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, 
-            alvo_x, alvo_y, blackboard.obstacles
+            alvo_x, alvo_y, blackboard.obstacles,
+            robot_id=blackboard.my_id
         )
         
         # 4. Gira encarando a bola a todo momento (Radar ativo)
@@ -1017,10 +1091,19 @@ class ActionFormDefensiveWall(Node):
         alvo_x = centro_x + (perp_x * self.offset_lateral)
         alvo_y = centro_y + (perp_y * self.offset_lateral)
 
+        # Geofence de segurança: barreira nunca entra na nossa grande área
+        if blackboard.our_goal_x < 0:
+            if alvo_x < -4.0 and abs(alvo_y) < 2.0:
+                alvo_x = -4.0
+        else:
+            if alvo_x > 4.0 and abs(alvo_y) < 2.0:
+                alvo_x = 4.0
+
         # 4. Navegação usando nosso APF
         vf, vl, _ = blackboard.controller.calculate_velocity(
             blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, 
-            alvo_x, alvo_y, blackboard.obstacles
+            alvo_x, alvo_y, blackboard.obstacles,
+            robot_id=blackboard.my_id
         )
         
         # 5. Gira cravado encarando a bola para preparar o rebote
@@ -1083,7 +1166,8 @@ class ActionMarkEnemy(Node):
         # Navega com APF
         vf, vl, _ = blackboard.controller.calculate_velocity(
             blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, 
-            alvo_x, alvo_y, blackboard.obstacles
+            alvo_x, alvo_y, blackboard.obstacles,
+            robot_id=blackboard.my_id
         )
         
         # Gira encarando a bola a todo momento (Radar ativo)
@@ -1120,7 +1204,9 @@ class ActionPositionForShortPass(Node):
         alvo_y = blackboard.ball_pos.y + (math.sin(angulo_final) * self.distancia)
 
         vf, vl, _ = blackboard.controller.calculate_velocity(
-            blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, alvo_x, alvo_y, blackboard.obstacles)
+            blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, alvo_x, alvo_y, blackboard.obstacles,
+            robot_id=blackboard.my_id
+        )
         
         # Gira para olhar para a bola, pronto para o passe (Domínio magnético)
         target_angle = math.atan2(blackboard.ball_pos.y - blackboard.my_pos.pos.y, blackboard.ball_pos.x - blackboard.my_pos.pos.x)
@@ -1149,7 +1235,9 @@ class ActionPositionForCross(Node):
         alvo_y = self.y_offset
 
         vf, vl, _ = blackboard.controller.calculate_velocity(
-            blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, alvo_x, alvo_y, blackboard.obstacles)
+            blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, alvo_x, alvo_y, blackboard.obstacles,
+            robot_id=blackboard.my_id
+        )
         
         # Gira acompanhando a bola
         target_angle = math.atan2(blackboard.ball_pos.y - blackboard.my_pos.pos.y, blackboard.ball_pos.x - blackboard.my_pos.pos.x)
@@ -1223,7 +1311,8 @@ class ActionPositionForKickoff(Node):
 
         vf, vl, _ = blackboard.controller.calculate_velocity(
             blackboard.my_pos.pos.x, blackboard.my_pos.pos.y, blackboard.my_pos.yaw, 
-            alvo_x, alvo_y, blackboard.obstacles
+            alvo_x, alvo_y, blackboard.obstacles,
+            robot_id=blackboard.my_id
         )
         
         target_angle = math.atan2(look_y - blackboard.my_pos.pos.y, look_x - blackboard.my_pos.pos.x)

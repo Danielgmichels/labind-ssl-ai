@@ -80,8 +80,8 @@ class NavigationManager:
     def __init__(
         self,
         planner_type: str = "LEGACY_APF",
-        max_vel: float = 2.5,
-        max_acc: float = 4.0,
+        max_vel: float = 2.0,
+        max_acc: float = 3.0,
         kp_linear: float = 2.0,
         kp_angular: float = 2.0,
         max_angular_vel: float = 5.0,
@@ -144,10 +144,10 @@ class NavigationManager:
         # 4. Extração e separação de obstáculos circulares e zonas proibidas
         parsed_obs, forbidden_zones = self._parse_obstacles_and_zones(obstacles)
 
-        # 5. Tratamento de Unstuck / Projeção de Partida e Meta fora dos obstáculos
+        # 5. Tratamento de Unstuck para partida e proteção da grande área
         safe_start_x, safe_start_y = self._project_if_inside_obstacle(robot_x, robot_y, parsed_obs)
-        safe_goal_x, safe_goal_y = self._project_if_inside_obstacle(
-            clamped_target_x, clamped_target_y, parsed_obs, reference_point=(robot_x, robot_y)
+        safe_goal_x, safe_goal_y = self._project_if_inside_forbidden_zone(
+            clamped_target_x, clamped_target_y, forbidden_zones
         )
 
         # 6. Planejamento Geométrico
@@ -262,12 +262,39 @@ class NavigationManager:
 
         forbidden_zones: List[Dict[str, float]] = []
         if has_defense_walls:
-            # Grande Área Esquerda (Nossa defesa): X de -6.0 a -4.8, Y de -1.2 a 1.2
-            forbidden_zones.append({'xmin': -6.0, 'xmax': -4.8, 'ymin': -1.2, 'ymax': 1.2})
-            # Grande Área Direita (Inimiga): X de 4.8 a 6.0, Y de -1.2 a 1.2
-            forbidden_zones.append({'xmin': 4.8, 'xmax': 6.0, 'ymin': -1.2, 'ymax': 1.2})
+            # Grande Área Esquerda (Nossa defesa): X de -6.0 a -4.2, Y de -1.8 a 1.8
+            forbidden_zones.append({'xmin': -6.0, 'xmax': -4.2, 'ymin': -1.8, 'ymax': 1.8})
+            # Grande Área Direita (Inimiga): X de 4.2 a 6.0, Y de -1.8 a 1.8
+            forbidden_zones.append({'xmin': 4.2, 'xmax': 6.0, 'ymin': -1.8, 'ymax': 1.8})
 
         return parsed_obs, forbidden_zones
+
+    def _project_if_inside_forbidden_zone(
+        self,
+        gx: float,
+        gy: float,
+        forbidden_zones: List[Dict[str, float]],
+        margin: float = 0.20
+    ) -> Tuple[float, float]:
+        """Projeta a meta para fora da grande área caso um jogador de linha tenha sido ordenado para dentro dela."""
+        for zone in forbidden_zones:
+            xmin, xmax = zone['xmin'], zone['xmax']
+            ymin, ymax = zone['ymin'], zone['ymax']
+            if (xmin <= gx <= xmax) and (ymin <= gy <= ymax):
+                candidates = []
+                # Borda frontal em direção ao centro de campo
+                if xmax >= 4.0:
+                    candidates.append((xmin - margin, gy))
+                if xmin <= -4.0:
+                    candidates.append((xmax + margin, gy))
+                # Bordas laterais superior e inferior
+                candidates.append((gx, ymax + margin))
+                candidates.append((gx, ymin - margin))
+
+                best_pt = min(candidates, key=lambda c: (c[0] - gx)**2 + (c[1] - gy)**2)
+                gx = max(self.FIELD_X_MIN, min(best_pt[0], self.FIELD_X_MAX))
+                gy = max(self.FIELD_Y_MIN, min(best_pt[1], self.FIELD_Y_MAX))
+        return gx, gy
 
     def _project_if_inside_obstacle(
         self,
