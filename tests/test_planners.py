@@ -439,5 +439,144 @@ class TestCircularVisibilityGraphPlanner(unittest.TestCase):
             self.assertFalse(inside_box, f"Waypoint {pt} invadiu a área de defesa!")
 
 
+class TestPolygonalVisibilityGraphPlanner(unittest.TestCase):
+    """Bateria de testes unitários do Algoritmo 1A: Grafo de Visibilidade Poligonal + A* (VG_ASTAR)."""
+
+    def setUp(self):
+        self.planner = get_path_planner("VG_ASTAR")
+
+    def test_direct_line_of_sight_early_return(self):
+        start = (-2.0, 0.0)
+        goal = (2.0, 0.0)
+        obstacles = [{'x': 0.0, 'y': 2.0, 'radius': 0.09}]
+        path = self.planner.plan(start, goal, obstacles, forbidden_zones=[])
+
+        self.assertEqual(len(path), 2)
+        self.assertEqual(path[0], start)
+        self.assertEqual(path[1], goal)
+
+    def test_detour_around_single_obstacle(self):
+        start = (-2.0, 0.0)
+        goal = (2.0, 0.0)
+        obstacles = [{'x': 0.0, 'y': 0.0, 'radius': 0.09}]
+        path = self.planner.plan(start, goal, obstacles, forbidden_zones=[])
+
+        self.assertGreater(len(path), 2)
+        self.assertEqual(path[0], start)
+        self.assertEqual(path[-1], goal)
+
+        # Distância segura mínima em torno do obstáculo
+        min_allowed_dist = 0.22
+        for wp in path:
+            dist = math.hypot(wp[0] - 0.0, wp[1] - 0.0)
+            self.assertGreaterEqual(dist, min_allowed_dist - 0.01)
+
+    def test_multiple_obstacles_navigation(self):
+        start = (-3.0, 0.0)
+        goal = (3.0, 0.0)
+        obstacles = [
+            {'x': -1.5, 'y': 0.0, 'radius': 0.09},
+            {'x': 0.0, 'y': 0.1, 'radius': 0.09},
+            {'x': 1.5, 'y': -0.1, 'radius': 0.09}
+        ]
+        path = self.planner.plan(start, goal, obstacles, forbidden_zones=[])
+
+        self.assertGreaterEqual(len(path), 3)
+        self.assertEqual(path[0], start)
+        self.assertEqual(path[-1], goal)
+
+    def test_unstuck_when_start_inside_obstacle(self):
+        start = (0.05, 0.05)
+        goal = (2.0, 0.0)
+        obstacles = [{'x': 0.0, 'y': 0.0, 'radius': 0.09}]
+        path = self.planner.plan(start, goal, obstacles, forbidden_zones=[])
+
+        self.assertGreaterEqual(len(path), 2)
+        self.assertEqual(path[-1], goal)
+
+    def test_execution_time_under_two_milliseconds(self):
+        import time
+        start = (-3.5, 0.0)
+        goal = (3.5, 0.0)
+        obstacles = [
+            {'x': -2.0, 'y': 0.1, 'radius': 0.09},
+            {'x': -0.5, 'y': -0.2, 'radius': 0.09},
+            {'x': 0.8, 'y': 0.3, 'radius': 0.09},
+            {'x': 2.0, 'y': -0.1, 'radius': 0.09},
+        ]
+        # Warmup
+        self.planner.plan(start, goal, obstacles, forbidden_zones=[])
+
+        t0 = time.perf_counter()
+        for _ in range(50):
+            self.planner.plan(start, goal, obstacles, forbidden_zones=[])
+        t1 = time.perf_counter()
+
+        avg_time_ms = ((t1 - t0) / 50.0) * 1000.0
+        self.assertLess(avg_time_ms, 2.0)
+
+    def test_forbidden_zone_penalty_box_circumvention(self):
+        start = (-5.0, 2.5)
+        goal = (-5.0, -2.5)
+        forbidden_zones = [{'xmin': -6.0, 'xmax': -4.2, 'ymin': -1.8, 'ymax': 1.8}]
+
+        path = self.planner.plan(start, goal, obstacles=[], forbidden_zones=forbidden_zones)
+
+        self.assertGreater(len(path), 2)
+        self.assertEqual(path[0], start)
+        self.assertEqual(path[-1], goal)
+
+        for pt in path:
+            x, y = pt
+            inside_box = (-6.0 <= x <= -4.2) and (-1.8 <= y <= 1.8)
+            self.assertFalse(inside_box, f"Waypoint {pt} violou o limite da grande área!")
+
+    def test_contested_ball_kickoff_reaches_goal(self):
+        start = (-1.0, 0.0)
+        goal = (0.0, 0.0)
+        obstacles = [{'x': 0.18, 'y': 0.0, 'radius': 0.09, 'is_robot': True}]
+
+        path = self.planner.plan(start, goal, obstacles, forbidden_zones=[])
+
+        self.assertGreaterEqual(len(path), 2)
+        self.assertAlmostEqual(path[-1][0], 0.0, places=2)
+        self.assertAlmostEqual(path[-1][1], 0.0, places=2)
+
+    def test_forbidden_zone_goal_inside_box_projects_safely(self):
+        start = (-3.9, -0.3)
+        goal = (4.43, -0.91)
+        forbidden_zones = [
+            {'xmin': -6.0, 'xmax': -4.2, 'ymin': -1.8, 'ymax': 1.8},
+            {'xmin': 4.2, 'xmax': 6.0, 'ymin': -1.8, 'ymax': 1.8}
+        ]
+        obstacles = [
+            {'x': 0.7, 'y': -0.2, 'radius': 0.09},
+            {'x': 1.0, 'y': -0.8, 'radius': 0.09},
+            {'x': 2.0, 'y': -0.5, 'radius': 0.09},
+        ]
+        path = self.planner.plan(start, goal, obstacles, forbidden_zones)
+
+        self.assertGreater(len(path), 2)
+        self.assertEqual(path[0], start)
+        self.assertLessEqual(path[-1][0], 4.05)
+        self.assertAlmostEqual(path[-1][1], -0.91, places=2)
+
+        for pt in path:
+            x, y = pt
+            inside_box = (4.2 <= x <= 6.0) and (-1.8 <= y <= 1.8)
+            self.assertFalse(inside_box, f"Waypoint {pt} invadiu a área de defesa!")
+
+    def test_navigation_manager_with_vg_astar(self):
+        mgr = NavigationManager(planner_type="VG_ASTAR", max_vel=2.0, max_acc=3.0)
+        obstacles = [MockRobotPos(0.0, 0.0, r_id=2)]
+        vf, vl, vw = mgr.calculate_velocity(
+            robot_x=-2.0, robot_y=0.0, robot_yaw=0.0,
+            target_x=2.0, target_y=0.0,
+            obstacles=obstacles,
+            robot_id=1
+        )
+        self.assertTrue(vf > 0.0 or abs(vl) > 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
