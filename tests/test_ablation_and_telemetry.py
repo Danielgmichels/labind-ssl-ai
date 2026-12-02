@@ -1,6 +1,19 @@
+import csv
+import json
+import os
+import tempfile
 import time
 import types
 import unittest
+
+from communication.RefereeClient import parse_referee_packet
+from experiments.match_logger import (
+    CYCLE_COLUMNS,
+    EVENT_COLUMNS,
+    MatchTelemetryLogger,
+    TacticalEventTracker,
+)
+from state import ssl_gc_game_event_pb2, ssl_gc_referee_message_pb2
 
 from behavior_tree.actions import ActionPositionForPass, ActionShieldBall
 from behavior_tree.conditions import (
@@ -156,6 +169,153 @@ class TestMaestroAblationToggles(unittest.TestCase):
             enable_pass_transfer=False,
         )
         self.assertEqual(roles_transfer_off[1], "ATACANTE")
+
+
+class TestRefereeClientParsing(unittest.TestCase):
+    def test_parse_referee_packet_scores_fouls_and_events(self):
+        msg = ssl_gc_referee_message_pb2.Referee()
+        msg.packet_timestamp = 123456
+        msg.stage = ssl_gc_referee_message_pb2.Referee.NORMAL_FIRST_HALF
+        msg.command = ssl_gc_referee_message_pb2.Referee.NORMAL_START
+        msg.command_counter = 1
+        msg.command_timestamp = 123456
+        for team_info in (msg.yellow, msg.blue):
+            team_info.red_cards = 0
+            team_info.timeouts = 4
+            team_info.timeout_time = 300000000
+            team_info.goalkeeper = 0
+        msg.yellow.name = "LabIND"
+        msg.yellow.score = 3
+        msg.yellow.yellow_cards = 1
+        msg.yellow.foul_counter = 2
+        msg.blue.name = "RoboTeam"
+        msg.blue.score = 1
+        msg.blue.yellow_cards = 0
+        msg.blue.foul_counter = 4
+        msg.designated_position.x = 1500.0
+        msg.designated_position.y = -2500.0
+        ev = msg.game_events.add()
+        ev.type = ssl_gc_game_event_pb2.GameEvent.GOAL
+
+        parsed = parse_referee_packet(msg.SerializeToString())
+        self.assertEqual(parsed["command"], "NORMAL_START")
+        self.assertEqual(parsed["stage"], "NORMAL_FIRST_HALF")
+        self.assertEqual(parsed["designated_pos"], (1.5, -2.5))
+        self.assertEqual(parsed["yellow_score"], 3)
+        self.assertEqual(parsed["blue_score"], 1)
+        self.assertEqual(parsed["yellow_fouls"], 2)
+        self.assertEqual(parsed["blue_fouls"], 4)
+        self.assertEqual(parsed["yellow_cards"], 1)
+        self.assertEqual(parsed["game_events"], ["GOAL"])
+
+
+class TestMatchTelemetryLoggerAndTracker(unittest.TestCase):
+    def test_buffered_1500_cycles_and_flush_on_close(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            logger = MatchTelemetryLogger(
+                log_dir=tmpdir,
+                run_id="synthetic_1500",
+                metadata={"ablation": "V3", "planner": "C_VG", "team": "yellow"},
+                flush_every=1200,
+            )
+
+            for i in range(1, 1501):
+                logger.log_cycle({
+                    "cycle_idx": i,
+                    "timestamp_s": round(i / 60.0, 6),
+                    "referee_cmd": "NORMAL_START",
+                    "perception_ms": 0.4,
+                    "maestro_ms": 0.2,
+                    "bt_utility_ms": 0.8,
+                    "navigation_ms": 1.5,
+                    "navigation_max_robot_ms": 0.6,
+                    "comm_ms": 0.1,
+                    "total_cycle_ms": 3.0,
+                    "active_robots": 11,
+                    "ball_x": 0.0,
+                    "ball_y": 0.0,
+                    "carrier_id": 1,
+                    "carrier_team": "OURS",
+                    "role_switches": 0,
+                    "min_support_opp_dist_m": 1.2,
+                    "max_support_pass_score": 0.75,
+                    "open_pass_available": 1,
+                    "min_inter_robot_dist_m": 0.5,
+                    "area_invasion_flag": 0,
+                })
+
+            # Before close: exactly 1200 rows flushed
+            with open(logger.cycles_path, "r", encoding="utf-8") as f:
+                rows_before = list(csv.reader(f))
+            self.assertEqual(rows_before[0], CYCLE_COLUMNS)
+            self.assertEqual(len(rows_before) - 1, 1200)
+
+            logger.close()
+
+            # After close: all 1500 rows present
+            with open(logger.cycles_path, "r", encoding="utf-8") as f:
+                rows_after = list(csv.reader(f))
+            self.assertEqual(len(rows_after) - 1, 1500)
+
+            with open(logger.metadata_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            self.assertEqual(meta["ablation"], "V3")
+            self.assertIn("git_commit_hash", meta)
+            self.assertIn("cpu_cores", meta)
+
+    def test_tactical_event_tracker_events(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            logger = MatchTelemetryLogger(log_dir=tmpdir, run_id="events_test", flush_every=100)
+            tracker = TacticalEventTracker(logger, is_yellow=True)
+
+            # Cycle 1: baseline scores & possession start
+            tracker.update_events(
+                cycle_idx=1, timestamp_s=0.1,
+                carrier_id=1, carrier_team="OURS",
+                min_inter_robot_dist_m=0.15, area_invasion_flag=1,
+                bb_last_pass_time=0.0, bb_last_passer_id=-1, bb_pass_target_robot=-1,
+                max_support_pass_score=0.70,
+                referee_state={"yellow_score": 0, "blue_score": 0},
+            )
+            # Cycle 2 (0.2s later): still colliding (debounced!), pass initiated
+            tracker.update_events(
+                cycle_idx=2, timestamp_s=0.3,
+                carrier_id=1, carrier_team="OURS",
+                min_inter_robot_dist_m=0.14, area_invasion_flag=1,
+                bb_last_pass_time=100.0, bb_last_passer_id=1, bb_pass_target_robot=2,
+                max_support_pass_score=0.80,
+                referee_state={"yellow_score": 0, "blue_score": 0},
+            )
+            # Cycle 3 (0.7s later): pass completed by robot 2, goal scored
+            tracker.update_events(
+                cycle_idx=3, timestamp_s=0.7,
+                carrier_id=2, carrier_team="OURS",
+                min_inter_robot_dist_m=0.50, area_invasion_flag=0,
+                bb_last_pass_time=100.0, bb_last_passer_id=1, bb_pass_target_robot=2,
+                max_support_pass_score=0.80,
+                referee_state={"yellow_score": 1, "blue_score": 0},
+            )
+            # Cycle 4 (1.1s later): possession lost > 0.30s
+            tracker.update_events(
+                cycle_idx=4, timestamp_s=1.1,
+                carrier_id=-1, carrier_team="NONE",
+                min_inter_robot_dist_m=0.50, area_invasion_flag=0,
+                bb_last_pass_time=100.0, bb_last_passer_id=1, bb_pass_target_robot=2,
+                max_support_pass_score=0.80,
+                referee_state={"yellow_score": 1, "blue_score": 0},
+            )
+            logger.close()
+
+            with open(logger.events_path, "r", encoding="utf-8") as f:
+                rows = list(csv.reader(f))
+            self.assertEqual(rows[0], EVENT_COLUMNS)
+            event_types = [r[2] for r in rows[1:]]
+            self.assertEqual(event_types.count("COLLISION"), 1)
+            self.assertIn("AREA_INVASION", event_types)
+            self.assertIn("PASS_ATTEMPT", event_types)
+            self.assertIn("PASS_COMPLETE", event_types)
+            self.assertIn("GOAL_FOR", event_types)
+            self.assertIn("POSSESSION_END", event_types)
 
 
 if __name__ == "__main__":
