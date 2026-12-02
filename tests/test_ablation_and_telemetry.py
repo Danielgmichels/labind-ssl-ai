@@ -16,9 +16,11 @@ from experiments.match_logger import (
 )
 from experiments.plot_results import plot_all
 from experiments.run_experiment import (
+    _encode_ws_text_frame,
     build_arg_parser as build_orch_arg_parser,
     build_exp2a_dispute_formation,
     build_exp2b_offensive_formation,
+    build_gc_reset_messages,
     build_kickoff_formation,
     build_run_command,
     run_experiment_1,
@@ -376,6 +378,14 @@ class TestExperimentOrchestrator(unittest.TestCase):
         run_experiment_2(args2)
         args3 = parser.parse_args(["--exp", "3", "--n-runs", "1", "--max-cycles", "10000", "--dry-run"])
         run_experiment_3(args3)
+
+    def test_gc_reset_messages_and_ws_frame(self):
+        pre, start = build_gc_reset_messages()
+        self.assertEqual(pre[0], {"resetMatch": True})
+        self.assertEqual(start["change"]["newCommandChange"]["command"]["type"], "FORCE_START")
+        frame = _encode_ws_text_frame('{"resetMatch":true}')
+        self.assertEqual(frame[0], 0x81)
+        self.assertTrue((frame[1] & 0x80) != 0)
 
 
 class TestAnalysisAndPlottingSmoke(unittest.TestCase):
