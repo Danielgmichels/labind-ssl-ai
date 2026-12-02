@@ -7,12 +7,14 @@ import types
 import unittest
 
 from communication.RefereeClient import parse_referee_packet
+from experiments.analyze_experiments import analyze_all
 from experiments.match_logger import (
     CYCLE_COLUMNS,
     EVENT_COLUMNS,
     MatchTelemetryLogger,
     TacticalEventTracker,
 )
+from experiments.plot_results import plot_all
 from experiments.run_experiment import (
     build_arg_parser as build_orch_arg_parser,
     build_exp2a_dispute_formation,
@@ -372,6 +374,94 @@ class TestExperimentOrchestrator(unittest.TestCase):
         run_experiment_2(args2)
         args3 = parser.parse_args(["--exp", "3", "--n-runs", "1", "--max-cycles", "10000", "--dry-run"])
         run_experiment_3(args3)
+
+
+class TestAnalysisAndPlottingSmoke(unittest.TestCase):
+    def _write_synthetic_run(self, sub_dir, run_id, meta, n_cycles=600, switches=0, open_pass=1):
+        logger = MatchTelemetryLogger(log_dir=sub_dir, run_id=run_id, metadata=meta, flush_every=1200)
+        for i in range(1, n_cycles + 1):
+            logger.log_cycle({
+                "cycle_idx": i,
+                "timestamp_s": round(i / 60.0, 6),
+                "referee_cmd": "NORMAL_START",
+                "perception_ms": 0.4,
+                "maestro_ms": 0.2,
+                "bt_utility_ms": 0.8,
+                "navigation_ms": 1.6,
+                "navigation_max_robot_ms": 0.5,
+                "comm_ms": 0.1,
+                "total_cycle_ms": 3.1,
+                "active_robots": 11,
+                "ball_x": 0.5,
+                "ball_y": 0.0,
+                "carrier_id": 1,
+                "carrier_team": "OURS" if i % 2 == 0 else "NONE",
+                "role_switches": switches if i % 10 == 0 else 0,
+                "min_support_opp_dist_m": 1.5 if open_pass else 0.6,
+                "max_support_pass_score": 0.75 if open_pass else 0.30,
+                "open_pass_available": open_pass,
+                "min_inter_robot_dist_m": 0.5,
+                "area_invasion_flag": 0,
+            })
+        logger.log_event("PASS_ATTEMPT", 1.0, 60, actor_id=1, target_id=2, score_value=0.75)
+        logger.log_event("PASS_COMPLETE", 1.5, 90, actor_id=1, target_id=2, score_value=0.75, duration_s=0.5)
+        logger.log_event("SHOT_TAKEN", 2.0, 120, actor_id=1, score_value=0.80)
+        logger.log_event("POSSESSION_END", 2.5, 150, actor_id=1, duration_s=1.5)
+        logger.close()
+
+    def test_analyze_and_plot_end_to_end_smoke(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = os.path.join(tmpdir, "data")
+            out_dir = os.path.join(tmpdir, "results")
+
+            for v in ("V1", "V2", "V2B", "V3"):
+                for r in range(1, 4):
+                    self._write_synthetic_run(
+                        os.path.join(data_dir, "exp1"),
+                        f"exp1_{v}_blue_r{r:02d}",
+                        {"ablation": v, "team": "blue"},
+                    )
+            for mode, hyst, sw in [("maestro_on", True, 0), ("maestro_off", False, 1)]:
+                for r in range(1, 3):
+                    self._write_synthetic_run(
+                        os.path.join(data_dir, "exp2a"),
+                        f"exp2a_{mode}_blue_r{r:02d}",
+                        {"enable_hysteresis": hyst, "team": "blue"},
+                        switches=sw,
+                    )
+            for mode, fs in [("freespace_on", True), ("freespace_off", False)]:
+                for r in range(1, 3):
+                    self._write_synthetic_run(
+                        os.path.join(data_dir, "exp2b"),
+                        f"exp2b_{mode}_blue_r{r:02d}",
+                        {"enable_free_space": fs, "team": "blue"},
+                        open_pass=1 if fs else 0,
+                    )
+            self._write_synthetic_run(
+                os.path.join(data_dir, "exp3"),
+                "exp3_V3_latency_blue_r01",
+                {"ablation": "V3", "team": "blue"},
+                n_cycles=700,
+            )
+
+            analyze_all(data_dir, out_dir, target_n=3)
+            plot_all(data_dir, out_dir)
+
+            expected_files = [
+                "live_progress.md",
+                "stats_report.md",
+                "table_ablation_matches.tex",
+                "table_exp2_maestro_freespace.tex",
+                "table_latency_budget.tex",
+                os.path.join("figures", "fig_exp1_ablation.pdf"),
+                os.path.join("figures", "fig_exp1_ablation.png"),
+                os.path.join("figures", "fig_exp2_maestro_freespace.pdf"),
+                os.path.join("figures", "fig_exp2_maestro_freespace.png"),
+                os.path.join("figures", "fig_exp3_latency_cdf.pdf"),
+                os.path.join("figures", "fig_exp3_latency_cdf.png"),
+            ]
+            for rel in expected_files:
+                self.assertTrue(os.path.exists(os.path.join(out_dir, rel)), f"Missing {rel}")
 
 
 if __name__ == "__main__":
