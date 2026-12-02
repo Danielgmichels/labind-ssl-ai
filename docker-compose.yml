@@ -10,7 +10,8 @@ services:
       - .:/app
     environment:
       - PYTHONUNBUFFERED=1
-    command: ["python", "main.py", "--team", "yellow"]
+      - AI_EXTRA_ARGS=${AI_EXTRA_ARGS:-}
+    command: ["sh", "-c", "python main.py --team yellow ${AI_EXTRA_ARGS:-}"]
 
   time_azul:
     build: .
@@ -21,4 +22,5 @@ services:
       - .:/app
     environment:
       - PYTHONUNBUFFERED=1
-    command: ["python", "main.py", "--team", "blue"]
+      - AI_EXTRA_ARGS=${AI_EXTRA_ARGS:-}
+    command: ["sh", "-c", "python main.py --team blue ${AI_EXTRA_ARGS:-}"]
