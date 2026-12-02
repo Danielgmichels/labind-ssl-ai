@@ -13,6 +13,16 @@ from experiments.match_logger import (
     MatchTelemetryLogger,
     TacticalEventTracker,
 )
+from experiments.run_experiment import (
+    build_arg_parser as build_orch_arg_parser,
+    build_exp2a_dispute_formation,
+    build_exp2b_offensive_formation,
+    build_kickoff_formation,
+    build_run_command,
+    run_experiment_1,
+    run_experiment_2,
+    run_experiment_3,
+)
 from state import ssl_gc_game_event_pb2, ssl_gc_referee_message_pb2
 
 from behavior_tree.actions import ActionPositionForPass, ActionShieldBall
@@ -316,6 +326,52 @@ class TestMatchTelemetryLoggerAndTracker(unittest.TestCase):
             self.assertIn("PASS_COMPLETE", event_types)
             self.assertIn("GOAL_FOR", event_types)
             self.assertIn("POSSESSION_END", event_types)
+
+
+class TestExperimentOrchestrator(unittest.TestCase):
+    def test_formations_have_11_robots_per_team(self):
+        y, b = build_kickoff_formation()
+        self.assertEqual(len(y), 11)
+        self.assertEqual(len(b), 11)
+        ball_2a, y2a, b2a = build_exp2a_dispute_formation(seed=0, team="yellow")
+        self.assertEqual(len(ball_2a), 2)
+        self.assertEqual(len(y2a), 11)
+        self.assertEqual(len(b2a), 11)
+        ball_2b, y2b, b2b = build_exp2b_offensive_formation(seed=1, team="blue")
+        self.assertEqual(len(ball_2b), 2)
+        self.assertEqual(len(y2b), 11)
+        self.assertEqual(len(b2b), 11)
+
+    def test_build_run_command_flags(self):
+        cmd = build_run_command(
+            python_exe="python3",
+            team="blue",
+            ablation="V3",
+            log_dir="experiments/data/exp2a",
+            run_id="r01",
+            duration_s=120.0,
+            no_hysteresis=True,
+            no_pass_transfer=True,
+            no_free_space=True,
+            quiet=True,
+        )
+        self.assertIn("--team", cmd)
+        self.assertIn("blue", cmd)
+        self.assertIn("--ablation", cmd)
+        self.assertIn("V3", cmd)
+        self.assertIn("--no-hysteresis", cmd)
+        self.assertIn("--no-pass-transfer", cmd)
+        self.assertIn("--no-free-space", cmd)
+        self.assertIn("--quiet", cmd)
+
+    def test_dry_run_all_experiments(self):
+        parser = build_orch_arg_parser()
+        args1 = parser.parse_args(["--exp", "1", "--n-runs", "2", "--variants", "V1", "V3", "--dry-run"])
+        run_experiment_1(args1)
+        args2 = parser.parse_args(["--exp", "2", "--n-runs", "1", "--dry-run"])
+        run_experiment_2(args2)
+        args3 = parser.parse_args(["--exp", "3", "--n-runs", "1", "--max-cycles", "10000", "--dry-run"])
+        run_experiment_3(args3)
 
 
 if __name__ == "__main__":
