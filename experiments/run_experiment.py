@@ -187,7 +187,7 @@ def run_experiment_1(args) -> None:
 
     for variant in variants:
         for i in range(n_runs):
-            team = "yellow" if (i % 2 == 0) else "blue"
+            team = args.team
             run_id = f"exp1_{variant}_{team}_r{i + 1:02d}"
             cmd = build_run_command(
                 python_exe=args.python,
@@ -211,7 +211,7 @@ def run_experiment_2(args) -> None:
         log_dir_2a = os.path.join(args.output_dir, "exp2a")
         for mode, no_hyst, no_pt in [("maestro_on", False, False), ("maestro_off", True, True)]:
             for i in range(n_runs):
-                team = "yellow" if (i % 2 == 0) else "blue"
+                team = args.team
                 ball, yellow, blue = build_exp2a_dispute_formation(seed=i, team=team)
                 run_id = f"exp2a_{mode}_{team}_r{i + 1:02d}"
                 cmd = build_run_command(
@@ -231,7 +231,7 @@ def run_experiment_2(args) -> None:
         log_dir_2b = os.path.join(args.output_dir, "exp2b")
         for mode, no_fs in [("freespace_on", False), ("freespace_off", True)]:
             for i in range(n_runs):
-                team = "yellow" if (i % 2 == 0) else "blue"
+                team = args.team
                 ball, yellow, blue = build_exp2b_offensive_formation(seed=i, team=team)
                 run_id = f"exp2b_{mode}_{team}_r{i + 1:02d}"
                 cmd = build_run_command(
@@ -255,7 +255,7 @@ def run_experiment_3(args) -> None:
     yellow, blue = build_kickoff_formation()
 
     for i in range(n_runs):
-        team = "yellow" if (i % 2 == 0) else "blue"
+        team = args.team
         run_id = f"exp3_V3_latency_{team}_r{i + 1:02d}"
         cmd = build_run_command(
             python_exe=args.python,
@@ -272,6 +272,7 @@ def run_experiment_3(args) -> None:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Orchestrator for paper Experiments 1-3.")
     parser.add_argument("--exp", type=int, required=True, choices=[1, 2, 3], help="Experiment number (1, 2, or 3).")
+    parser.add_argument("--team", default="blue", choices=["yellow", "blue"], help="Our team color (default: blue).")
     parser.add_argument("--output-dir", default=os.path.join("experiments", "data"), help="Root directory for telemetry logs.")
     parser.add_argument("--python", default=sys.executable, help="Python executable to run main.py.")
     parser.add_argument("--grsim-ip", default="127.0.0.1", help="grSim replacement IP.")
