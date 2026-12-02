@@ -335,6 +335,8 @@ class TestExperimentOrchestrator(unittest.TestCase):
         y, b = build_kickoff_formation()
         self.assertEqual(len(y), 11)
         self.assertEqual(len(b), 11)
+        self.assertTrue(all(x < 0 for _, x, _, _ in b))
+        self.assertTrue(all(x > 0 for _, x, _, _ in y))
         ball_2a, y2a, b2a = build_exp2a_dispute_formation(seed=0, team="yellow")
         self.assertEqual(len(ball_2a), 2)
         self.assertEqual(len(y2a), 11)

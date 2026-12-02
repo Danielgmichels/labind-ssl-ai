@@ -33,13 +33,13 @@ def build_kickoff_formation() -> Tuple[
     List[Tuple[int, float, float, float]],
     List[Tuple[int, float, float, float]],
 ]:
-    """Return symmetric 11v11 kickoff formations (yellow on -x, blue on +x)."""
-    yellow = list(_BASE_FORMATION_LEFT)
-    blue = [(rid, -x, -y, 3.14159) for (rid, x, y, _) in _BASE_FORMATION_LEFT]
+    """Return symmetric 11v11 kickoff formations (blue on -x, yellow on +x)."""
+    blue = list(_BASE_FORMATION_LEFT)
+    yellow = [(rid, -x, -y, 3.14159) for (rid, x, y, _) in _BASE_FORMATION_LEFT]
     return yellow, blue
 
 
-def build_exp2a_dispute_formation(seed: int, team: str = "yellow") -> Tuple[
+def build_exp2a_dispute_formation(seed: int, team: str = "blue") -> Tuple[
     Tuple[float, float],
     List[Tuple[int, float, float, float]],
     List[Tuple[int, float, float, float]],
@@ -49,7 +49,7 @@ def build_exp2a_dispute_formation(seed: int, team: str = "yellow") -> Tuple[
     positioning two allied attackers near a contested ball with supporting teammates.
     """
     rng = random.Random(1000 + seed)
-    sign = 1.0 if team == "yellow" else -1.0
+    sign = 1.0 if team == "blue" else -1.0
     bx = rng.uniform(-1.5, 1.5)
     by = rng.uniform(-1.5, 1.5)
 
@@ -69,7 +69,7 @@ def build_exp2a_dispute_formation(seed: int, team: str = "yellow") -> Tuple[
     return (bx, by), yellow, blue
 
 
-def build_exp2b_offensive_formation(seed: int, team: str = "yellow") -> Tuple[
+def build_exp2b_offensive_formation(seed: int, team: str = "blue") -> Tuple[
     Tuple[float, float],
     List[Tuple[int, float, float, float]],
     List[Tuple[int, float, float, float]],
@@ -79,7 +79,7 @@ def build_exp2b_offensive_formation(seed: int, team: str = "yellow") -> Tuple[
     placing our attacker in possession in the attacking half against marked defenders.
     """
     rng = random.Random(2000 + seed)
-    sign = 1.0 if team == "yellow" else -1.0
+    sign = 1.0 if team == "blue" else -1.0
     bx = sign * rng.uniform(1.5, 2.8)
     by = rng.uniform(-1.2, 1.2)
 
