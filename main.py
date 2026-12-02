@@ -25,6 +25,9 @@ from communication.RefereeClient import RefereeClient
 from communication.ActionClient import ActionClient
 from navigation.APF import ProportionalController
 from strategy.Maestro import maestro_distribui_papeis
+from strategy.pass_scoring import get_best_pass_decision
+from strategy.shot_scoring import get_best_shot_decision
+from experiments.match_logger import MatchTelemetryLogger, TacticalEventTracker
 
 # Novos imports da arquitetura
 from world.Blackboard import Blackboard
@@ -108,6 +111,61 @@ def resolve_ablation_config(args):
     }
 
 
+class _TimedNavigationProxy:
+    """Wraps NavigationManager to measure per-cycle and max-robot navigation time."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.cycle_ns = 0
+        self.max_robot_ns = 0
+
+    def reset_cycle(self):
+        self.cycle_ns = 0
+        self.max_robot_ns = 0
+
+    def calculate_velocity(self, *args, **kwargs):
+        t0 = time.perf_counter_ns()
+        res = self._inner.calculate_velocity(*args, **kwargs)
+        dt = time.perf_counter_ns() - t0
+        self.cycle_ns += dt
+        if dt > self.max_robot_ns:
+            self.max_robot_ns = dt
+        return res
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+class _TimedActionProxy:
+    """Wraps ActionClient to measure comm latency and detect kicks for telemetry."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.cycle_ns = 0
+        self.last_kick_robot_id = -1
+        self.last_kick_speed = 0.0
+
+    def reset_cycle(self):
+        self.cycle_ns = 0
+        self.last_kick_robot_id = -1
+        self.last_kick_speed = 0.0
+
+    def send_command(self, robot_id, v_forward, v_left, vw, kick_speed=0.0, kick_angle=0.0, dribbler_speed=0.0):
+        t0 = time.perf_counter_ns()
+        res = self._inner.send_command(
+            robot_id, v_forward, v_left, vw,
+            kick_speed=kick_speed, kick_angle=kick_angle, dribbler_speed=dribbler_speed,
+        )
+        self.cycle_ns += time.perf_counter_ns() - t0
+        if kick_speed and kick_speed > 0.0:
+            self.last_kick_robot_id = int(robot_id)
+            self.last_kick_speed = float(kick_speed)
+        return res
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 # ==========================================
 # LOOP PRINCIPAL (Integração)
 # ==========================================
@@ -131,8 +189,26 @@ def main():
     # 2. Inicializa os módulos de infraestrutura
     vision = VisionClient(port=5558) 
     referee = RefereeClient(ip="224.5.23.1", port=10003)
-    controller = NavigationManager(planner_type=cfg["planner"], max_vel=2.0, max_acc=3.0)
-    action = ActionClient(port=porta_comando)
+    raw_controller = NavigationManager(planner_type=cfg["planner"], max_vel=2.0, max_acc=3.0)
+    raw_action = ActionClient(port=porta_comando)
+
+    telemetry = None
+    tracker = None
+    if args.log_dir:
+        telemetry = MatchTelemetryLogger(
+            log_dir=args.log_dir,
+            run_id=args.run_id,
+            metadata={
+                "team": args.team,
+                **cfg,
+            },
+        )
+        tracker = TacticalEventTracker(telemetry, is_yellow=is_yellow)
+        controller = _TimedNavigationProxy(raw_controller)
+        action = _TimedActionProxy(raw_action)
+    else:
+        controller = raw_controller
+        action = raw_action
     
     # 3. Inicializa o WorldModel e o Blackboard
     world = WorldModel(is_yellow=is_yellow)
@@ -170,11 +246,22 @@ def main():
 
             start_time = time.perf_counter()
             cycle_idx += 1
+            if telemetry is not None:
+                controller.reset_cycle()
+                action.reset_cycle()
             
             # ==========================================
             # FASE 1: PERCEPÇÃO (Atualizar o WorldModel)
             # ==========================================
-            cmd, stage, desig_x, desig_y = referee.get_latest_command()
+            t_perc_0 = time.perf_counter_ns()
+            ref_state = referee.get_latest_state()
+            if ref_state is not None:
+                cmd = ref_state["command"]
+                stage = ref_state["stage"]
+                desig = ref_state["designated_pos"]
+                desig_x, desig_y = desig if desig is not None else (None, None)
+            else:
+                cmd, stage, desig_x, desig_y = None, None, None, None
             
             if cmd is not None:
                 # Lógica do árbitro mantida fora do WorldModel por gerar efeitos colaterais visuais/simulador
@@ -259,10 +346,12 @@ def main():
                     enemies_list.append(r)
                     
             bb.enemies = enemies_list
+            t_perc_ns = time.perf_counter_ns() - t_perc_0
 
             # ==========================================
             # FASE 2: O MAESTRO (Distribuição Tática)
             # ==========================================
+            t_maestro_0 = time.perf_counter_ns()
             papeis_anteriores = getattr(bb, 'papeis', {})
             
             # Maestro agora recebe listas limpas e informações de passe em trânsito
@@ -281,10 +370,12 @@ def main():
             
             bb.papeis = papeis_do_time
             bb.team = team_robots
+            t_maestro_ns = time.perf_counter_ns() - t_maestro_0
 
             # ==========================================
             # FASE 3: COMPORTAMENTO E AÇÃO (Multi-Agente)
             # ==========================================
+            t_bt_0 = time.perf_counter_ns()
             for robo in team_robots:
                 robo_id = robo.id
                 
@@ -312,6 +403,95 @@ def main():
                     
                     # 3. Aciona o Cérebro
                     arvore_mestra.tick(bb)
+            t_bt_total_ns = time.perf_counter_ns() - t_bt_0
+
+            # ==========================================
+            # TELEMETRIA (60 Hz)
+            # ==========================================
+            if telemetry is not None:
+                ts_rel = start_time - run_start_time
+                perception_ms = t_perc_ns / 1e6
+                maestro_ms = t_maestro_ns / 1e6
+                nav_ms = controller.cycle_ns / 1e6
+                nav_max_ms = controller.max_robot_ns / 1e6
+                comm_ms = action.cycle_ns / 1e6
+                bt_util_ms = max(0.0, (t_bt_total_ns - controller.cycle_ns - action.cycle_ns) / 1e6)
+                total_cycle_ms = perception_ms + maestro_ms + bt_util_ms + nav_ms + comm_ms
+
+                carrier_id, carrier_team = tracker.detect_carrier(
+                    getattr(bb, 'ball_pos', None), team_robots, enemies_list
+                )
+                role_switches = tracker.compute_role_switches(papeis_do_time)
+                min_support_opp_dist = tracker.compute_min_support_opp_dist(
+                    papeis_do_time, team_robots, enemies_list
+                )
+                min_inter_dist = tracker.compute_min_inter_robot_dist(team_robots, enemies_list)
+                area_inv = tracker.compute_area_invasion(papeis_do_time, team_robots)
+
+                # Avaliação passiva de passe (mesmo critério geométrico em todas variantes)
+                max_pass_score = 0.0
+                attacker_id = next((rid for rid, rname in papeis_do_time.items() if rname == "ATACANTE"), None)
+                if attacker_id is not None and world.ball.visible:
+                    try:
+                        pass_dec = get_best_pass_decision(world, bb, attacker_id, only_forward=False)
+                        if pass_dec is not None and getattr(pass_dec, 'best_score', None) is not None:
+                            max_pass_score = float(pass_dec.best_score)
+                    except Exception:
+                        max_pass_score = 0.0
+                open_pass = 1 if max_pass_score >= 0.50 else 0
+
+                shot_score = None
+                shot_actor = -1
+                if action.last_kick_robot_id >= 0 and papeis_do_time.get(action.last_kick_robot_id) == "ATACANTE":
+                    shot_actor = action.last_kick_robot_id
+                    try:
+                        shot_dec = get_best_shot_decision(world, shot_actor)
+                        if shot_dec is not None and getattr(shot_dec, 'best_score', None) is not None:
+                            shot_score = float(shot_dec.best_score)
+                    except Exception:
+                        shot_score = 0.0
+
+                tracker.update_events(
+                    cycle_idx=cycle_idx,
+                    timestamp_s=ts_rel,
+                    carrier_id=carrier_id,
+                    carrier_team=carrier_team,
+                    min_inter_robot_dist_m=min_inter_dist,
+                    area_invasion_flag=area_inv,
+                    bb_last_pass_time=getattr(bb, 'last_pass_time', 0.0),
+                    bb_last_passer_id=getattr(bb, 'last_passer_id', -1),
+                    bb_pass_target_robot=getattr(bb, 'pass_target_robot', -1),
+                    max_support_pass_score=max_pass_score,
+                    shot_taken_score=shot_score,
+                    shot_actor_id=shot_actor,
+                    referee_state=ref_state,
+                )
+
+                ball_x = float(world.ball.x) if world.ball.visible else 0.0
+                ball_y = float(world.ball.y) if world.ball.visible else 0.0
+                telemetry.log_cycle({
+                    "cycle_idx": cycle_idx,
+                    "timestamp_s": round(ts_rel, 6),
+                    "referee_cmd": bb.referee_command or "NONE",
+                    "perception_ms": round(perception_ms, 4),
+                    "maestro_ms": round(maestro_ms, 4),
+                    "bt_utility_ms": round(bt_util_ms, 4),
+                    "navigation_ms": round(nav_ms, 4),
+                    "navigation_max_robot_ms": round(nav_max_ms, 4),
+                    "comm_ms": round(comm_ms, 4),
+                    "total_cycle_ms": round(total_cycle_ms, 4),
+                    "active_robots": len(team_robots),
+                    "ball_x": round(ball_x, 4),
+                    "ball_y": round(ball_y, 4),
+                    "carrier_id": carrier_id,
+                    "carrier_team": carrier_team,
+                    "role_switches": role_switches,
+                    "min_support_opp_dist_m": round(min_support_opp_dist, 4),
+                    "max_support_pass_score": round(max_pass_score, 4),
+                    "open_pass_available": open_pass,
+                    "min_inter_robot_dist_m": round(min_inter_dist, 4),
+                    "area_invasion_flag": area_inv,
+                })
                         
             # ==========================================
             # PAINEL DE DEBUG
@@ -332,7 +512,8 @@ def main():
             if sleep_time > 0:
                 time.sleep(sleep_time)
     finally:
-        pass
+        if telemetry is not None:
+            telemetry.close()
 
 if __name__ == "__main__":
     main()
