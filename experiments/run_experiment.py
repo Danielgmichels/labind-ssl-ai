@@ -58,22 +58,19 @@ def build_exp2a_dispute_formation(seed: int, team: str = "blue") -> Tuple[
     """
     rng = random.Random(1000 + seed)
     sign = 1.0 if team == "blue" else -1.0
-    bx = rng.uniform(-1.5, 1.5)
+    bx = sign * rng.uniform(0.2, 1.5)
     by = rng.uniform(-1.5, 1.5)
 
     yellow, blue = build_kickoff_formation()
-    # Place two allied robots equidistantly contesting the ball
+    ours = yellow if team == "yellow" else blue
+    yaw_ours = 0.0 if sign > 0 else 3.14159
+
+    # Place two allied robots equidistantly contesting the ball + support in midfield
     d_offset = rng.uniform(0.35, 0.55)
-    contested = [
-        (1, bx - sign * d_offset, by + 0.15, 0.0 if sign > 0 else 3.14159),
-        (2, bx - sign * d_offset, by - 0.15, 0.0 if sign > 0 else 3.14159),
-    ]
-    if team == "yellow":
-        for idx, pos in enumerate(contested, start=1):
-            yellow[idx] = pos
-    else:
-        for idx, pos in enumerate(contested, start=1):
-            blue[idx] = pos
+    ours[1] = (1, bx - sign * d_offset, by + 0.15, yaw_ours)
+    ours[2] = (2, bx - sign * d_offset, by - 0.15, yaw_ours)
+    ours[3] = (3, bx - sign * 1.2, max(-3.0, min(3.0, by - 1.2)), yaw_ours)
+    ours[4] = (4, bx - sign * 1.2, max(-3.0, min(3.0, by + 1.2)), yaw_ours)
     return (bx, by), yellow, blue
 
 
@@ -98,11 +95,14 @@ def build_exp2b_offensive_formation(seed: int, team: str = "blue") -> Tuple[
     yaw_ours = 0.0 if sign > 0 else 3.14159
     yaw_opps = 3.14159 if sign > 0 else 0.0
 
-    # Attacker with ball + support wings + midfielder
+    # Attacker with ball + support wings + attacking midfielders in offensive half
     ours[1] = (1, bx - sign * 0.15, by, yaw_ours)
     ours[2] = (2, bx + sign * 1.2, 2.0, yaw_ours)
     ours[3] = (3, bx + sign * 1.2, -2.0, yaw_ours)
-    ours[4] = (4, bx - sign * 1.0, 0.0, yaw_ours)
+    ours[4] = (4, bx - sign * 0.8, 0.0, yaw_ours)
+    ours[5] = (5, sign * 0.6, 2.5, yaw_ours)
+    ours[6] = (6, sign * 0.6, -2.5, yaw_ours)
+    ours[7] = (7, sign * 0.2, 0.0, yaw_ours)
 
     # Opponents marking lanes in defensive half
     opps[1] = (1, bx + sign * 1.0, by + rng.uniform(-0.3, 0.3), yaw_opps)
@@ -386,11 +386,6 @@ def _execute_run(
         ip=grsim_ip,
         port=grsim_port,
     )
-    if settle_s > 0:
-        time.sleep(settle_s)
-
-    if gc_reset:
-        send_gc_ws_messages(gc_host, gc_port, [start_msg])
 
     monitor = MatchMonitor(
         ball=ball,
@@ -404,6 +399,10 @@ def _execute_run(
     )
     monitor.start()
     proc = subprocess.Popen(cmd, cwd=PROJECT_ROOT)
+    if settle_s > 0:
+        time.sleep(settle_s)
+    if gc_reset:
+        send_gc_ws_messages(gc_host, gc_port, [start_msg])
     try:
         return proc.wait()
     except KeyboardInterrupt:
