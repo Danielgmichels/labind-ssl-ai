@@ -196,13 +196,19 @@ def extract_exp1_run_metrics(run: Dict[str, Any]) -> Dict[str, float]:
     area_invasions = sum(1 for e in events if e.get("event_type") == "AREA_INVASION")
 
     return {
+        "pass_attempts": float(len(pass_attempts)),
+        "pass_completes": float(len(pass_completes)),
         "pass_rate_pct": pass_rate_pct,
         "passes_per_min": passes_per_min,
+        "shots_total": float(len(shots)),
+        "shots_open": float(len(open_shots)),
         "open_shot_pct": open_shot_pct,
         "mean_retention_s": mean_retention_s,
         "possession_pct": possession_pct,
         "goals_for": float(goals_for),
         "goals_against": float(goals_against),
+        "collisions": float(collisions),
+        "area_invasions": float(area_invasions),
         "collisions_invasions": float(collisions + area_invasions),
     }
 
@@ -306,6 +312,7 @@ def analyze_all(data_dir: str, out_dir: str, target_n: int = 10) -> Dict[str, An
     # 1. Experiment 1
     exp1_runs = discover_runs(os.path.join(data_dir, "exp1"))
     exp1_by_var: Dict[str, List[Dict[str, float]]] = {v: [] for v in EXP1_VARIANTS}
+    exp1_per_run_rows: List[List[Any]] = []
     for r in exp1_runs:
         var = r["metadata"].get("ablation")
         if not var:
@@ -317,6 +324,25 @@ def analyze_all(data_dir: str, out_dir: str, target_n: int = 10) -> Dict[str, An
             m = extract_exp1_run_metrics(r)
             if m:
                 exp1_by_var[var].append(m)
+                exp1_per_run_rows.append([
+                    r["run_id"], var,
+                    int(m["pass_attempts"]), int(m["pass_completes"]), round(m["pass_rate_pct"], 2), round(m["passes_per_min"], 2),
+                    int(m["shots_total"]), int(m["shots_open"]), round(m["open_shot_pct"], 2),
+                    round(m["mean_retention_s"], 3), round(m["possession_pct"], 2),
+                    int(m["goals_for"]), int(m["goals_against"]),
+                    int(m["collisions"]), int(m["area_invasions"]),
+                ])
+
+    with open(os.path.join(out_dir, "exp1_per_run_summary.csv"), "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "run_id", "variant",
+            "pass_attempts", "pass_completes", "pass_rate_pct", "passes_per_min",
+            "shots_total", "shots_open", "open_shot_pct",
+            "mean_retention_s", "possession_pct",
+            "goals_for", "goals_against", "collisions", "area_invasions",
+        ])
+        writer.writerows(exp1_per_run_rows)
 
     exp1_metrics_spec = [
         ("pass_rate_pct", "Passes Completados (\\%)", "Passes Completados (%)"),
@@ -516,6 +542,26 @@ def analyze_all(data_dir: str, out_dir: str, target_n: int = 10) -> Dict[str, An
         st = exp1_stats[key]
         adj_str = ", ".join(f"{k}: p={v:.4f}" for k, v in st["pairwise_adj_p"].items())
         report_lines.append(f"- **{label_md}**: Kruskal H={st['kruskal_h']:.3f} (p={st['kruskal_p']:.4f}) | {adj_str}")
+
+    report_lines.extend([
+        "",
+        "### Totais Absolutos por Variante (Experimento 1)",
+        "| Variante | Runs | Passes (Certos/Tent.) | Chutes (Abertos/Total) | Gols (Pró/Contra) | Colisões | Invasões |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ])
+    for v in EXP1_VARIANTS:
+        ms = exp1_by_var[v]
+        if not ms:
+            continue
+        pa = int(sum(m["pass_attempts"] for m in ms))
+        pc = int(sum(m["pass_completes"] for m in ms))
+        st_tot = int(sum(m["shots_total"] for m in ms))
+        so_tot = int(sum(m["shots_open"] for m in ms))
+        gf = int(sum(m["goals_for"] for m in ms))
+        ga = int(sum(m["goals_against"] for m in ms))
+        col = int(sum(m["collisions"] for m in ms))
+        inv = int(sum(m["area_invasions"] for m in ms))
+        report_lines.append(f"| {v} | {len(ms)} | {pc}/{pa} | {so_tot}/{st_tot} | {gf}/{ga} | {col} | {inv} |")
 
     report_lines.extend(["", "## Tabela 3 — Maestro & Free-Space", *md_t3, "", "## Tabela 4 — Orçamento 60 Hz", *md_t4])
     with open(os.path.join(out_dir, "stats_report.md"), "w", encoding="utf-8") as f:
