@@ -111,6 +111,28 @@ def resolve_ablation_config(args):
     }
 
 
+def extract_max_pass_score(pass_dec) -> float:
+    """Extract the highest pass utility score from a PassDecision."""
+    if pass_dec is None:
+        return 0.0
+    best = getattr(pass_dec, "best_candidate", None)
+    if best is not None and getattr(best, "score", None) is not None:
+        return float(best.score)
+    candidates = getattr(pass_dec, "all_candidates", None) or []
+    return max((float(c.score) for c in candidates if getattr(c, "score", None) is not None), default=0.0)
+
+
+def extract_max_shot_score(shot_dec) -> float:
+    """Extract the highest shot utility score from a ShotDecision."""
+    if shot_dec is None:
+        return 0.0
+    best = getattr(shot_dec, "best_candidate", None)
+    if best is not None and getattr(best, "score", None) is not None:
+        return float(best.score)
+    candidates = getattr(shot_dec, "all_candidates", None) or []
+    return max((float(c.score) for c in candidates if getattr(c, "score", None) is not None), default=0.0)
+
+
 class _TimedNavigationProxy:
     """Wraps NavigationManager to measure per-cycle and max-robot navigation time."""
 
@@ -434,20 +456,22 @@ def main():
                 if attacker_id is not None and world.ball.visible:
                     try:
                         pass_dec = get_best_pass_decision(world, bb, attacker_id, only_forward=False)
-                        if pass_dec is not None and getattr(pass_dec, 'best_score', None) is not None:
-                            max_pass_score = float(pass_dec.best_score)
+                        max_pass_score = extract_max_pass_score(pass_dec)
                     except Exception:
                         max_pass_score = 0.0
                 open_pass = 1 if max_pass_score >= 0.50 else 0
 
                 shot_score = None
                 shot_actor = -1
-                if action.last_kick_robot_id >= 0 and papeis_do_time.get(action.last_kick_robot_id) == "ATACANTE":
+                if (
+                    action.last_kick_robot_id >= 0
+                    and papeis_do_time.get(action.last_kick_robot_id) == "ATACANTE"
+                    and action.last_kick_speed >= 5.8
+                ):
                     shot_actor = action.last_kick_robot_id
                     try:
                         shot_dec = get_best_shot_decision(world, shot_actor)
-                        if shot_dec is not None and getattr(shot_dec, 'best_score', None) is not None:
-                            shot_score = float(shot_dec.best_score)
+                        shot_score = extract_max_shot_score(shot_dec)
                     except Exception:
                         shot_score = 0.0
 

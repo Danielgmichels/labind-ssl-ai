@@ -23,6 +23,7 @@ from experiments.run_experiment import (
     build_gc_reset_messages,
     build_kickoff_formation,
     build_run_command,
+    compute_neutral_drop_position,
     run_experiment_1,
     run_experiment_2,
     run_experiment_3,
@@ -39,8 +40,14 @@ from behavior_tree.conditions import (
 )
 from behavior_tree.trees.attacker import build_atacante_apoio_tree, build_attacker_tree
 from behavior_tree.trees.master import build_master_tree
-from main import build_arg_parser, resolve_ablation_config
+from main import (
+    build_arg_parser,
+    extract_max_pass_score,
+    extract_max_shot_score,
+    resolve_ablation_config,
+)
 from strategy.Maestro import maestro_distribui_papeis
+from strategy.tactical_utils import PassCandidate, PassDecision, ShotCandidate, ShotDecision
 
 
 def _collect_nodes(node):
@@ -386,6 +393,21 @@ class TestExperimentOrchestrator(unittest.TestCase):
         frame = _encode_ws_text_frame('{"resetMatch":true}')
         self.assertEqual(frame[0], 0x81)
         self.assertTrue((frame[1] & 0x80) != 0)
+        self.assertEqual(pre[1]["change"]["updateConfigChange"]["matchType"], "FRIENDLY")
+        self.assertEqual(compute_neutral_drop_position(2.0, 2.5), (2.0, 1.5))
+        self.assertEqual(compute_neutral_drop_position(-2.0, -2.5), (-2.0, -1.5))
+
+    def test_extract_pass_and_shot_scores_from_decisions(self):
+        p_cand = PassCandidate(receiver_id=2, receiver_role="ATACANTE_APOIO_ESQ", target_point=(1.0, 2.0), score=0.73)
+        p_dec = PassDecision(best_candidate=p_cand, best_target_robot=2, all_candidates=[p_cand])
+        self.assertAlmostEqual(extract_max_pass_score(p_dec), 0.73)
+
+        p_low = PassCandidate(receiver_id=3, receiver_role="ATACANTE_APOIO_DIR", target_point=(1.0, -2.0), score=0.38)
+        self.assertAlmostEqual(extract_max_pass_score(PassDecision(all_candidates=[p_low])), 0.38)
+
+        s_cand = ShotCandidate(target_y=0.2, score=0.81)
+        s_dec = ShotDecision(best_candidate=s_cand, best_target_y=0.2, all_candidates=[s_cand])
+        self.assertAlmostEqual(extract_max_shot_score(s_dec), 0.81)
 
 
 class TestAnalysisAndPlottingSmoke(unittest.TestCase):

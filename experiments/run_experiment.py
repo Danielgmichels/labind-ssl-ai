@@ -1,12 +1,14 @@
 import argparse
 import base64
 import json
+import math
 import os
 import random
 import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -15,6 +17,8 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from benchmarks.runner import reset_field
+from communication.RefereeClient import RefereeClient
+from communication.VisionClient import VisionClient
 
 
 # Standard 11v11 kickoff formation (SSL Div A coordinates in meters)
@@ -168,6 +172,7 @@ def build_gc_reset_messages() -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Return (pre_kickoff_messages, start_message) for ssl-game-controller /api/control."""
     pre = [
         {"resetMatch": True},
+        {"change": {"origin": "UI", "updateConfigChange": {"matchType": "FRIENDLY"}}},
         {"change": {"origin": "UI", "changeStageChange": {"newStage": "NORMAL_FIRST_HALF"}}},
         {"change": {"origin": "UI", "newCommandChange": {"command": {"type": "STOP", "forTeam": "UNKNOWN"}}}},
     ]
@@ -178,6 +183,131 @@ def build_gc_reset_messages() -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         }
     }
     return pre, start
+
+
+def compute_neutral_drop_position(bx: float, by: float) -> Tuple[float, float]:
+    """Compute a fair neutral lateral drop 1.0 m away from contested dribblers."""
+    drop_x = max(-4.5, min(4.5, float(bx)))
+    raw_y = float(by) - 1.0 if by > 0.0 else float(by) + 1.0
+    drop_y = max(-3.2, min(3.2, raw_y))
+    return round(drop_x, 3), round(drop_y, 3)
+
+
+class MatchMonitor:
+    """
+    Background monitor during a run that:
+    1. Restores FRIENDLY mode, resets positions, and sends FORCE_START after a goal.
+    2. Drops the ball neutrally if >=2 robots trap it motionless for >=4.0 s.
+    """
+
+    STUCK_DIST_M = 0.12
+    STUCK_DURATION_S = 4.0
+    ROBOT_CONTEST_RADIUS_M = 0.30
+
+    def __init__(
+        self,
+        ball: Tuple[float, float],
+        robots_yellow: List[Tuple[int, float, float, float]],
+        robots_blue: List[Tuple[int, float, float, float]],
+        grsim_ip: str,
+        grsim_port: int,
+        gc_host: str,
+        gc_port: int,
+        gc_reset: bool,
+    ):
+        self.ball = ball
+        self.robots_yellow = robots_yellow
+        self.robots_blue = robots_blue
+        self.grsim_ip = grsim_ip
+        self.grsim_port = grsim_port
+        self.gc_host = gc_host
+        self.gc_port = gc_port
+        self.gc_reset = gc_reset
+
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+    def _run_loop(self) -> None:
+        try:
+            vision = VisionClient(port=5558)
+            referee = RefereeClient(ip="224.5.23.1", port=10003)
+        except Exception as exc:
+            print(f"[MatchMonitor] Warning: failed to initialize Vision/Referee sockets ({exc})")
+            return
+
+        last_total_score: Optional[int] = None
+        last_cmd = "STOP"
+        anchor_ball: Optional[Tuple[float, float]] = None
+        anchor_ts = time.monotonic()
+
+        while not self._stop_event.is_set():
+            now = time.monotonic()
+
+            ref_state = referee.get_latest_state()
+            if ref_state is not None:
+                last_cmd = ref_state.get("command", last_cmd)
+                total_score = int(ref_state.get("yellow_score", 0)) + int(ref_state.get("blue_score", 0))
+                if last_total_score is not None and total_score > last_total_score:
+                    print("[MatchMonitor] Goal detected! Restoring FRIENDLY, resetting positions, and resuming...")
+                    if self.gc_reset:
+                        send_gc_ws_messages(self.gc_host, self.gc_port, [
+                            {"change": {"origin": "UI", "updateConfigChange": {"matchType": "FRIENDLY"}}},
+                            {"change": {"origin": "UI", "newCommandChange": {"command": {"type": "STOP", "forTeam": "UNKNOWN"}}}},
+                        ])
+                    reset_field(
+                        ball=self.ball,
+                        ball_vel=(0.0, 0.0),
+                        robots_yellow=self.robots_yellow,
+                        robots_blue=self.robots_blue,
+                        ip=self.grsim_ip,
+                        port=self.grsim_port,
+                    )
+                    time.sleep(0.5)
+                    if self.gc_reset:
+                        send_gc_ws_messages(self.gc_host, self.gc_port, [
+                            {"change": {"origin": "UI", "newCommandChange": {"command": {"type": "FORCE_START", "forTeam": "UNKNOWN"}}}},
+                        ])
+                    anchor_ball = None
+                    anchor_ts = time.monotonic()
+                last_total_score = total_score
+
+            vis_state = vision.get_latest_state()
+            if vis_state is not None and hasattr(vis_state, "last_seen_world"):
+                world_msg = vis_state.last_seen_world
+                ball_msg = getattr(world_msg, "ball", None)
+                if ball_msg is not None and getattr(ball_msg, "has_ball", True):
+                    bx = float(ball_msg.pos.x)
+                    by = float(ball_msg.pos.y)
+                    if last_cmd in ("NORMAL_START", "FORCE_START"):
+                        if anchor_ball is None or math.hypot(bx - anchor_ball[0], by - anchor_ball[1]) >= self.STUCK_DIST_M:
+                            anchor_ball = (bx, by)
+                            anchor_ts = now
+                        elif (now - anchor_ts) >= self.STUCK_DURATION_S:
+                            near_count = 0
+                            for team_attr in ("yellow_robots", "blue_robots"):
+                                for r in getattr(world_msg, team_attr, []):
+                                    if math.hypot(float(r.pos.x) - bx, float(r.pos.y) - by) < self.ROBOT_CONTEST_RADIUS_M:
+                                        near_count += 1
+                            if near_count >= 2:
+                                drop_pos = compute_neutral_drop_position(bx, by)
+                                print(f"[MatchMonitor] Ball stuck {self.STUCK_DURATION_S:.1f}s ({near_count} robots) -> neutral drop at {drop_pos}")
+                                reset_field(ball=drop_pos, ball_vel=(0.0, 0.0), ip=self.grsim_ip, port=self.grsim_port)
+                                anchor_ball = None
+                                anchor_ts = now
+                    else:
+                        anchor_ball = None
+                        anchor_ts = now
+
+            self._stop_event.wait(0.1)
 
 
 def send_gc_ws_messages(
@@ -262,6 +392,17 @@ def _execute_run(
     if gc_reset:
         send_gc_ws_messages(gc_host, gc_port, [start_msg])
 
+    monitor = MatchMonitor(
+        ball=ball,
+        robots_yellow=robots_yellow,
+        robots_blue=robots_blue,
+        grsim_ip=grsim_ip,
+        grsim_port=grsim_port,
+        gc_host=gc_host,
+        gc_port=gc_port,
+        gc_reset=gc_reset,
+    )
+    monitor.start()
     proc = subprocess.Popen(cmd, cwd=PROJECT_ROOT)
     try:
         return proc.wait()
@@ -269,6 +410,8 @@ def _execute_run(
         proc.terminate()
         proc.wait(timeout=5)
         raise
+    finally:
+        monitor.stop()
 
 
 def run_experiment_1(args) -> None:
