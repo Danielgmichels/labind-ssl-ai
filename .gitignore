@@ -19,4 +19,6 @@ __pycache__/
 # Benchmarks e telemetria bruta de simulação
 benchmarks/raw_logs/
 benchmarks/results/
+experiments/data/
 *.csv
+!experiments/results/*.csv
