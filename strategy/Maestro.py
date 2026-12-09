@@ -2,7 +2,8 @@ import math
 import time
 
 def maestro_distribui_papeis(team_robots, ball_pos, enemy_goal_x, last_roles=None, id_goleiro=0,
-                             last_pass_time=0.0, pass_target_robot=None, last_passer_id=None):
+                             last_pass_time=0.0, pass_target_robot=None, last_passer_id=None,
+                             enable_hysteresis=True, enable_pass_transfer=True):
     if last_roles is None: last_roles = {}
     papeis = {}
     if not team_robots: return papeis
@@ -17,7 +18,7 @@ def maestro_distribui_papeis(team_robots, ball_pos, enemy_goal_x, last_roles=Non
 
     # 1. Acha o Atacante (O robô mais perto da bola)
     # Verifica se há um passe ativo em trânsito (< 1.2s após o disparo do chute)
-    pass_in_progress = (time.time() - last_pass_time < 1.2) and (pass_target_robot is not None)
+    pass_in_progress = enable_pass_transfer and (time.time() - last_pass_time < 1.2) and (pass_target_robot is not None)
 
     min_dist_bola = float('inf')
     id_atacante = None
@@ -35,11 +36,11 @@ def maestro_distribui_papeis(team_robots, ball_pos, enemy_goal_x, last_roles=Non
             elif r_id == last_passer_id:
                 # O passador não recebe bônus de atacante
                 pass
-            elif last_roles.get(r_id, "") == "ATACANTE":
+            elif enable_hysteresis and last_roles.get(r_id, "") == "ATACANTE":
                 dist_bola -= 0.5
         else:
             # Histerese normal do Atacante (Evita que fiquem brigando pela bola)
-            if last_roles.get(r_id, "") == "ATACANTE":
+            if enable_hysteresis and last_roles.get(r_id, "") == "ATACANTE":
                 dist_bola -= 0.5 # Bônus: Finge estar 50cm mais perto para segurar a vaga
             
         if dist_bola < min_dist_bola:
@@ -56,17 +57,18 @@ def maestro_distribui_papeis(team_robots, ball_pos, enemy_goal_x, last_roles=Non
         if r_id not in papeis and (abs(r.pos.x) >= 0.001 or abs(r.pos.y) >= 0.001):
             dist_gol_inimigo = math.hypot(r.pos.x - enemy_goal_x, r.pos.y - 0.0)
             
-            papel_antigo = last_roles.get(r_id, "")
-            if papel_antigo == "ATACANTE_REBOTE":    dist_gol_inimigo -= 2.5 
-            elif papel_antigo == "ATACANTE_APOIO_ESQ":   dist_gol_inimigo -= 2.5 
-            elif papel_antigo == "ATACANTE_APOIO_DIR":   dist_gol_inimigo -= 2.0 
-            elif papel_antigo == "MEIA_ARMADOR":     dist_gol_inimigo -= 1.5
-            elif papel_antigo == "LATERAL_ESQUERDO": dist_gol_inimigo -= 1.0 
-            elif papel_antigo == "LATERAL_DIREITO":  dist_gol_inimigo -= 1.0 
-            elif papel_antigo == "MEIO_CAMPO":       dist_gol_inimigo -= 0.5 
-            elif papel_antigo == "VOLANTE":          dist_gol_inimigo += 0.5 
-            elif papel_antigo == "ZAGUEIRO_MARCACAO":dist_gol_inimigo += 1.5 
-            elif papel_antigo == "ZAGUEIRO_BLOQUEIO":dist_gol_inimigo += 2.5 
+            if enable_hysteresis:
+                papel_antigo = last_roles.get(r_id, "")
+                if papel_antigo == "ATACANTE_REBOTE":    dist_gol_inimigo -= 2.5 
+                elif papel_antigo == "ATACANTE_APOIO_ESQ":   dist_gol_inimigo -= 2.5 
+                elif papel_antigo == "ATACANTE_APOIO_DIR":   dist_gol_inimigo -= 2.0 
+                elif papel_antigo == "MEIA_ARMADOR":     dist_gol_inimigo -= 1.5
+                elif papel_antigo == "LATERAL_ESQUERDO": dist_gol_inimigo -= 1.0 
+                elif papel_antigo == "LATERAL_DIREITO":  dist_gol_inimigo -= 1.0 
+                elif papel_antigo == "MEIO_CAMPO":       dist_gol_inimigo -= 0.5 
+                elif papel_antigo == "VOLANTE":          dist_gol_inimigo += 0.5 
+                elif papel_antigo == "ZAGUEIRO_MARCACAO":dist_gol_inimigo += 1.5 
+                elif papel_antigo == "ZAGUEIRO_BLOQUEIO":dist_gol_inimigo += 2.5 
                 
             sobra.append((dist_gol_inimigo, r_id))
 

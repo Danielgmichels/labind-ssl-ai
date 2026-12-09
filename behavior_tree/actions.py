@@ -468,16 +468,17 @@ class ActionPositionForPass(Node):
     Corre para uma das pontas da área para dar opção de passe.
     Fica cravado no seu lado (Esquerdo ou Direito) para evitar caos no meio-campo.
     """
-    def __init__(self, lado_y):
+    def __init__(self, lado_y, use_free_space=True):
         super().__init__()
         self.lado_y = lado_y
+        self.use_free_space = use_free_space
 
     def tick(self, blackboard):
         if blackboard.my_pos is None or blackboard.ball_pos is None:
             return NodeState.FAILURE
 
         # 1. O Alvo Dinâmico (Free Space Positioning) ou Fallback Estático
-        free_space_target = getattr(blackboard, 'free_space_target', None)
+        free_space_target = getattr(blackboard, 'free_space_target', None) if self.use_free_space else None
         if free_space_target is not None:
             alvo_x, alvo_y = free_space_target
         else:
@@ -1024,9 +1025,10 @@ class ActionVolanteDefensivo(Node):
 # ==========================================
 class ActionLateral(Node):
     """Classe base para os laterais correrem pelos trilhos do campo ."""
-    def __init__(self, lado_y):
+    def __init__(self, lado_y, use_free_space=True):
         super().__init__()
-        self.lado_y = lado_y # Recebe a coordenada Y do trilho
+        self.lado_y = lado_y
+        self.use_free_space = use_free_space # Recebe a coordenada Y do trilho
 
     def tick(self, blackboard):
         if blackboard.my_pos is None or blackboard.ball_pos is None: return NodeState.FAILURE
